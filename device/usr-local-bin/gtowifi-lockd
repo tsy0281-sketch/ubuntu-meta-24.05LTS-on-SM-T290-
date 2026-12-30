@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""gtowifi-lockd - auto-lock the MATE session after N seconds of inactivity.
+
+Polls the X idle counter (libXss) and launches /usr/local/bin/gtowifi-lockscreen
+when the touch screen / keyboard has been idle for GTOWIFI_LOCK_TIMEOUT seconds
+(default 300).  Waits while the lock screen is up, then keeps watching.
+"""
+import ctypes
+import os
+import subprocess
+import sys
+import time
+
+LOCK_BIN = "/usr/local/bin/gtowifi-lockscreen"
+TIMEOUT = int(os.environ.get("GTOWIFI_LOCK_TIMEOUT", "300"))
+DISPLAY = os.environ.get("DISPLAY", ":0")
+
+
+class XScreenSaverInfo(ctypes.Structure):
+    _fields_ = [("window", ctypes.c_ulong),
+                ("state", ctypes.c_int),
+                ("kind", ctypes.c_int),
+                ("til_or_since", ctypes.c_ulong),
+                ("idle", ctypes.c_ulong),
+                ("eventMask", ctypes.c_ulong)]
+
+
+def main():
+    x11 = ctypes.CDLL("libX11.so.6")
+    xss = ctypes.CDLL("libXss.so.1")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(XScreenSaverInfo)
+    xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                          ctypes.POINTER(XScreenSaverInfo)]
+
+    dpy = x11.XOpenDisplay(DISPLAY.encode())
+    if not dpy:
+        sys.exit("gtowifi-lockd: cannot open display %s" % DISPLAY)
+    root = x11.XDefaultRootWindow(dpy)
+    info = xss.XScreenSaverAllocInfo()
+
+    while True:
+        time.sleep(1)
+        if not xss.XScreenSaverQueryInfo(dpy, root, info):
+            continue
+        idle = info.contents.idle / 1000.0
+        if idle >= TIMEOUT:
+            t0 = time.time()
+            p = subprocess.Popen([LOCK_BIN])
+            p.wait()
+            ran = time.time() - t0
+            if ran < 2.0:
+                # lock screen died immediately (crash?) - don't spin
+                time.sleep(30)
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main()

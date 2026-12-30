@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""gtowifi-lockscreen - Ubuntu/GNOME-style lock screen for the SM-T290 MATE session.
+
+Attract look: aubergine gradient, big centred clock + date, status icons in the
+top-right corner.  Tap anywhere (or press a key) and a PIN entry box + touch
+keypad appear; unlock with the root account password (1234).
+Keyboard/pointer stay grabbed so the panel cannot be reached while locked.
+Exits with code 0 when unlocked.
+"""
+import os
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+
+try:
+    import crypt
+except Exception:  # pragma: no cover
+    crypt = None
+
+PIN_LEN = 4
+
+
+def _shadow_hash():
+    try:
+        with open("/etc/shadow") as f:
+            for line in f:
+                if line.startswith("root:"):
+                    return line.split(":")[1]
+    except Exception:
+        pass
+    return None
+
+
+HASH = _shadow_hash()
+
+
+def check_pin(pin):
+    if HASH and crypt is not None:
+        try:
+            return crypt.crypt(pin, HASH) == HASH
+        except Exception:
+            pass
+    return False
+
+
+CSS = """
+window#lockwin {
+    background-image: linear-gradient(180deg, #6d1c1c 0%, #4c1230 28%, #2e0a2e 55%, #1c0619 80%, #140310 100%);
+}
+label#clock { color: #ffffff; font-family: Ubuntu; font-size: 118px; font-weight: 300; }
+label#clock.small { font-size: 50px; }
+label#date { color: #ffffff; font-family: Ubuntu; font-size: 25px; }
+label#date.small { font-size: 19px; }
+label#err { color: #ff8a80; font-size: 21px; }
+label#entry { color: #ffffff; font-size: 22px; font-family: Ubuntu; }
+label#entry.placeholder { color: rgba(255,255,255,0.60); }
+box#entrybox { background-color: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.36);
+               border-radius: 25px; min-width: 300px; min-height: 48px; }
+box#topright image { color: #ffffff; }
+button.key { min-width: 104px; min-height: 70px; font-size: 33px; font-weight: 400;
+             font-family: Ubuntu; color: #ffffff; background-color: rgba(255,255,255,0.12);
+             background-image: none; border: none; border-radius: 16px; box-shadow: none;
+             text-shadow: none; -gtk-icon-shadow: none; }
+button.key:active, button.key:checked { background-color: rgba(255,255,255,0.35); }
+button.key.ok { background-color: #e95420; }
+button.key.del { background-color: rgba(255,255,255,0.05); }
+"""
+
+
+class LockScreen:
+    def __init__(self):
+        self.pin = ""
+        self.fails = 0
+        self.locked_until = 0.0
+        self.grabbed = False
+        self.state = "attract"
+
+        self.win = Gtk.Window(title="Lock Screen")
+        self.win.set_name("lockwin")
+        self.win.set_decorated(False)
+        self.win.set_skip_taskbar_hint(True)
+        self.win.set_skip_pager_hint(True)
+        self.win.set_accept_focus(True)
+        self.win.set_focus_on_map(True)
+        self.win.set_keep_above(True)
+        self.win.set_default_size(1280, 800)
+        self.win.connect("key-press-event", self.on_key)
+        self.win.connect("button-press-event", self.on_tap)
+        self.win.connect("delete-event", lambda *a: True)
+        self.win.connect("map-event", self.on_map)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS.encode())
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        ov = Gtk.Overlay()
+        self.win.add(ov)
+
+        # ---- centre column: clock, date, (later) pin entry + keypad ----
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+        ov.add(box)
+
+        self.clock = Gtk.Label()
+        self.clock.set_name("clock")
+        box.pack_start(self.clock, False, False, 0)
+
+        self.date = Gtk.Label()
+        self.date.set_name("date")
+        box.pack_start(self.date, False, False, 0)
+
+        self.reveal_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.reveal_box.set_halign(Gtk.Align.CENTER)
+        box.pack_start(self.reveal_box, False, False, 0)
+
+        self.entrybox = Gtk.Box()
+        self.entrybox.set_name("entrybox")
+        self.entrybox.set_halign(Gtk.Align.CENTER)
+        self.entrybox.set_size_request(320, -1)
+        self.reveal_box.pack_start(self.entrybox, False, False, 18)
+
+        self.entry = Gtk.Label(label="Enter PIN")
+        self.entry.set_name("entry")
+        self.entry.get_style_context().add_class("placeholder")
+        self.entrybox.set_center_widget(self.entry)
+
+        self.err = Gtk.Label()
+        self.err.set_name("err")
+        self.err.set_text(" ")
+        self.reveal_box.pack_start(self.err, False, False, 0)
+
+        grid = Gtk.Grid()
+        grid.set_row_spacing(10)
+        grid.set_column_spacing(10)
+        grid.set_halign(Gtk.Align.CENTER)
+        self.reveal_box.pack_start(grid, False, False, 0)
+
+        keys = [("1", 0, 0), ("2", 0, 1), ("3", 0, 2),
+                ("4", 1, 0), ("5", 1, 1), ("6", 1, 2),
+                ("7", 2, 0), ("8", 2, 1), ("9", 2, 2)]
+        for label, r, c in keys:
+            btn = self.mkbtn(label)
+            btn.connect("clicked", self.on_digit, label)
+            grid.attach(btn, c, r, 1, 1)
+
+        bdel = self.mkbtn("\u2190")
+        bdel.get_style_context().add_class("del")
+        bdel.connect("clicked", self.on_del)
+        grid.attach(bdel, 0, 3, 1, 1)
+
+        b0 = self.mkbtn("0")
+        b0.connect("clicked", self.on_digit, "0")
+        grid.attach(b0, 1, 3, 1, 1)
+
+        bok = self.mkbtn("OK")
+        bok.get_style_context().add_class("ok")
+        bok.connect("clicked", self.on_ok)
+        grid.attach(bok, 2, 3, 1, 1)
+
+        # ---- top-right status icons (decorative, GNOME style) ----
+        tr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        tr.set_name("topright")
+        tr.set_halign(Gtk.Align.END)
+        tr.set_valign(Gtk.Align.START)
+        tr.set_margin_top(16)
+        tr.set_margin_end(18)
+        for name, px in (("network-wireless-symbolic", 22),
+                         ("audio-volume-high-symbolic", 22),
+                         ("system-shutdown-symbolic", 22),
+                         ("pan-down-symbolic", 12)):
+            img = Gtk.Image.new_from_icon_name(name, Gtk.IconSize.LARGE_TOOLBAR)
+            img.set_pixel_size(px)
+            tr.pack_start(img, False, False, 0)
+        ov.add_overlay(tr)
+
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+        GLib.timeout_add(800, self.raise_top)
+        GLib.timeout_add(400, self.try_grab)
+
+    def mkbtn(self, label):
+        b = Gtk.Button(label=label)
+        b.set_can_focus(False)
+        b.get_style_context().add_class("key")
+        return b
+
+    def on_map(self, w, ev):
+        self.try_grab()
+        self.raise_top()
+        return False
+
+    def try_grab(self):
+        if self.grabbed:
+            return False
+        disp = Gdk.Display.get_default()
+        gw = self.win.get_window()
+        if disp is None or gw is None:
+            return True
+        seat = disp.get_default_seat()
+        try:
+            # keyboard grab only: a pointer grab would stop the touch keypad
+            # buttons from receiving the clicks
+            status = seat.grab(gw, Gdk.SeatCapabilities.KEYBOARD,
+                               False, None, None, None, None)
+            self.grabbed = (status == Gdk.GrabStatus.SUCCESS)
+        except Exception:
+            self.grabbed = False
+        if not self.grabbed:
+            GLib.timeout_add(700, self.try_grab)
+        return False
+
+    def raise_top(self):
+        gw = self.win.get_window()
+        if gw is not None:
+            try:
+                gw.raise_()
+            except Exception:
+                pass
+        return True
+
+    def tick(self):
+        lt = time.localtime()
+        self.clock.set_text(time.strftime("%H:%M", lt))
+        self.date.set_text(time.strftime("%A %B %-d", lt))
+        return True
+
+    # ----- states -------------------------------------------------------
+    def enter_prompt(self):
+        if self.state == "prompt":
+            return
+        self.state = "prompt"
+        self.clock.get_style_context().add_class("small")
+        self.date.get_style_context().add_class("small")
+        self.reveal_box.show_all()
+        self.update_entry()
+
+    def update_entry(self):
+        ctx = self.entry.get_style_context()
+        if self.pin:
+            self.entry.set_text("\u25cf " * len(self.pin))
+            ctx.remove_class("placeholder")
+        else:
+            self.entry.set_text("Enter PIN")
+            ctx.add_class("placeholder")
+
+    # ----- input -------------------------------------------------------
+    def add(self, d):
+        if time.time() < self.locked_until:
+            return
+        if len(self.pin) >= PIN_LEN:
+            return
+        self.pin += d
+        self.err.set_text(" ")
+        self.update_entry()
+        if len(self.pin) == PIN_LEN:
+            GLib.timeout_add(120, self._auto_check)
+
+    def _auto_check(self):
+        self.check()
+        return False
+
+    def del_digit(self):
+        if time.time() < self.locked_until:
+            return
+        self.pin = self.pin[:-1]
+        self.update_entry()
+
+    def clear(self):
+        self.pin = ""
+        self.update_entry()
+
+    def check(self):
+        if time.time() < self.locked_until:
+            return
+        if check_pin(self.pin):
+            self.unlock()
+            return
+        self.fails += 1
+        self.pin = ""
+        self.update_entry()
+        self.err.set_text("Wrong PIN, try again")
+        if self.fails >= 5:
+            self.fails = 0
+            self.locked_until = time.time() + 5.0
+            self.err.set_text("Too many tries, wait 5 s")
+
+    def unlock(self):
+        self.err.set_text(" ")
+        self.win.destroy()
+        Gtk.main_quit()
+
+    def on_digit(self, btn, d):
+        self.add(d)
+
+    def on_del(self, btn):
+        self.del_digit()
+
+    def on_ok(self, btn):
+        self.check()
+
+    def on_tap(self, widget, event):
+        if self.state == "attract":
+            self.enter_prompt()
+        return True
+
+    def on_key(self, widget, event):
+        kv = event.keyval
+        if self.state == "attract":
+            self.enter_prompt()
+        if Gdk.KEY_0 <= kv <= Gdk.KEY_9:
+            self.add(chr(kv))
+        elif Gdk.KEY_KP_0 <= kv <= Gdk.KEY_KP_9:
+            self.add(chr(kv - Gdk.KEY_KP_0 + ord("0")))
+        elif kv == Gdk.KEY_BackSpace:
+            self.del_digit()
+        elif kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter):
+            self.check()
+        elif kv == Gdk.KEY_Escape:
+            self.clear()
+        return True
+
+
+def main():
+    ls = LockScreen()
+    ls.win.show_all()
+    ls.reveal_box.hide()
+    ls.win.fullscreen()
+    ls.win.present()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
