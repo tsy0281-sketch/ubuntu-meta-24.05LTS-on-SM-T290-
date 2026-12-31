@@ -1,6 +1,6 @@
 # samsung-gtowifi-ubuntu
 
-Ubuntu MATE 26.x on the **Samsung Galaxy Tab A 8.0 (2019) — SM-T290 (`gtowifi`, Snapdragon 429 / msm8917)**, booted with a custom initramfs that chroots into an Ubuntu rootfs located on the internal eMMC (`mmcblk0p69`), running on the postmarketOS-built downstream 4.9 kernel.
+Ubuntu MATE 24.x on the **Samsung Galaxy Tab A 8.0 (2019) — SM-T290 (`gtowifi`, Snapdragon 429 / msm8917)**, booted with a custom initramfs that chroots into an Ubuntu rootfs located on the internal eMMC (`mmcblk0p69`), running on the postmarketOS-built downstream 4.9 kernel.
 
 This repository holds the userspace scripts, boot hooks and PC-side tools that make the port usable:
 
